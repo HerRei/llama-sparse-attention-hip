@@ -1,0 +1,58 @@
+From eb6b43f1acac2ecb1c62b8c8d6fcc394dbce20b8 Mon Sep 17 00:00:00 2001
+From: Hermes Reisner <me@hermesreisner.com>
+Date: Wed, 23 Dec 2026 16:23:47 +0100
+Subject: [PATCH 1/3] tests : add sparse flash attention cases for the
+ Qwen4-35B-A3B shape
+
+Head size 256, 2 K/V heads, GQA 8, 2560 selected cells per token (n_kv_max),
+for q8_0, q4_0 and f16 K/V:
+- eval: 1 to 4 tokens at 16k cells (decode and speculative verify), 64 and 67
+  tokens at 32k cells (prompt batches), and two q8_0 cases with fewer cells
+- perf: 1, 3 and 256 tokens at 8k to 128k cells (q8_0 and f16)
+---
+ tests/test-backend-ops/attention.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index 75747c50c..9c6e0eb1e 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -1899,6 +1899,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
+ 
++    // sparse attn (Qwen4-35B-A3B shape: 256/256, 2 K/V heads, gqa 8, ~2560 selected cells per token)
++    // decode and speculative verify (1-4 tokens) deep enough for the sparse vec kernel on HIP, prompt batches for the sparse MMA kernel
++    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
++        for (int64_t nb : {1, 2, 3, 4}) {
++            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2560));
++        }
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 64, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2560));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 67, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2560));
++    }
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false,  300));
++    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 12288, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 1500));
++
+     // sparse mask + quantized cache
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+@@ -2166,6 +2178,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+ 
+ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ 
++    // Qwen4-35B-A3B QSA (256/256, 2 K/V heads, gqa 8, 2560 selected cells per token):
++    // decode, speculative verify with 2 draft tokens, and a prompt batch of 256 tokens at several depths
++    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
++        for (int64_t kv : {8192, 16384, 32768, 65536, 131072}) {
++            for (int64_t nb : {1, 3, 256}) {
++                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 2560));
++            }
++        }
++    }
++
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+-- 
+2.56.1
+

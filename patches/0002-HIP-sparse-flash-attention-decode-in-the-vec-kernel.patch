@@ -1,0 +1,234 @@
+From 24bc32985251022ba197f3dd4725191659f2b7b2 Mon Sep 17 00:00:00 2001
+From: Hermes Reisner <me@hermesreisner.com>
+Date: Wed, 23 Dec 2026 16:23:47 +0100
+Subject: [PATCH 2/3] HIP: sparse flash attention decode in the vec kernel
+
+With the n_kv_max hint (Qwen4 QSA), a quantized K/V cache at decode went to
+the vec kernel (GCN) or the quantized tile kernel (RDNA3/4). Both read the
+whole cache, so decode slowed down with depth.
+
+Compact the mask into one list of selected cells per Q tile with
+ggml_cuda_flash_attn_ext_compact_mask, as the sparse MMA and tile kernels do,
+and let the vec kernel read the K/V rows and mask values of the listed cells
+only. Cells past the end of a list are -inf. The compaction kernel gets a
+2-query variant for cols_per_block = 2.
+
+Taken on HIP for a quantized K/V with 1 to 4 Q columns when the cache has at
+least 8192 cells and a list is at most a quarter of it.
+GGML_CUDA_VEC_SPARSE=0 turns it off.
+---
+ ggml/src/ggml-cuda/fattn-vec.cuh | 51 +++++++++++++++++++++-----
+ ggml/src/ggml-cuda/fattn.cu      | 63 +++++++++++++++++++++++++++++++-
+ 2 files changed, 104 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index e39c625e4..cea90f4f2 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -20,7 +20,20 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
++// sparse decode (n_kv_max hint): the mask value of list entry k, -inf past the end of the list
++static __device__ __forceinline__ float fattn_vec_sparse_mask(
++        const half * maskh, const int32_t * rows, const int k, const int k_max, const int64_t offset) {
++    return k < k_max ? __half2float(maskh[offset + rows[k]]) : -INFINITY;
++}
++
++// sparse decode: the K/V row of list entry k, row 0 past the end of the list (its weight is exp(-inf) = 0)
++static __device__ __forceinline__ int64_t fattn_vec_sparse_row(const int32_t * rows, const int k, const int k_max) {
++    return k < k_max ? int64_t(rows[k]) : 0;
++}
++
++// use_sparse: KV_max holds one list of selected cells per (mask sequence, Q tile), ne11 (= the list length) entries each,
++// followed by the number of valid entries of each list, see ggml_cuda_flash_attn_ext_compact_mask
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool use_sparse = false> // D == head size
+ __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+ static __global__ void flash_attn_ext_vec(
+         const float2 * Q_ptr,
+@@ -275,16 +288,21 @@ static __global__ void flash_attn_ext_vec(
+ #endif // V_DOT2_F32_F16_AVAILABLE
+     }
+ 
+-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+-    const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+-    if constexpr (!use_kv_rows) {
++    static_assert(!use_sparse || (!use_kv_rows && !bias_indexed), "the sparse lists replace kv_rows and the indexed bias");
++    const int sparse_list = use_sparse ? (sequence % ne33)*int(gridDim.x) + int(blockIdx.x) : 0;
++    const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + sparse_list] :
++                          KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
++    const int32_t * rows = use_sparse  ? KV_max + int64_t(sparse_list)*ne11 :
++                           use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++    const half * maskh_rows = maskh; // sparse: the mask keeps its full width and is read at the listed cells
++    if constexpr (!use_kv_rows && !use_sparse) {
+         K += blockIdx.y*nthreads * s11;
+         V += blockIdx.y*nthreads * s21;
+     }
+     maskh += blockIdx.y*nthreads;
+     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+              // Increment pointers after each loop:
+-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
++             K += use_kv_rows || use_sparse ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows || use_sparse ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+ 
+         // Calculate KQ tile and keep track of new maximum KQ values:
+         float KQ_reg[ncols]; // KQ in registers.
+@@ -298,7 +316,8 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
++            const char * K_row = use_sparse  ? K + fattn_vec_sparse_row(rows, k_VKQ_0 + i_KQ, k_VKQ_max)*s11 :
++                                 use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+ 
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+@@ -311,7 +330,8 @@ static __global__ void flash_attn_ext_vec(
+ 
+                 if constexpr (!bias_indexed) {
+                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
++                        sum += slope*(use_sparse ? fattn_vec_sparse_mask(maskh_rows, rows, k_VKQ_0 + i_KQ, k_VKQ_max, int64_t(j)*s31)
++                                                 : __half2float(maskh[j*ne11 + i_KQ]));
+                     }
+ 
+                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+@@ -362,7 +382,8 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
++            const char * V_row = V + (use_sparse  ? fattn_vec_sparse_row(rows, k_VKQ_0 + k, k_VKQ_max)*s21 :
++                                      use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+ 
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+             half2 KQ_k[ncols];
+@@ -571,6 +592,9 @@ static __global__ void flash_attn_ext_vec(
+ #pragma clang diagnostic pop
+ #endif // __clang__
+ 
++// defined in fattn.cu
++bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst);
++
+ template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+@@ -589,10 +613,19 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
+         }
+     }
++    bool use_sparse = false;
++#ifdef GGML_USE_HIP
++    if constexpr (!use_logit_softcap) {
++        if (ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst)) {
++            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
++            use_sparse = true;
++        }
++    }
++#endif // GGML_USE_HIP
+     const bool need_f16_K = type_K == GGML_TYPE_F16;
+     const bool need_f16_V = type_V == GGML_TYPE_F16;
+     constexpr size_t nbytes_shared = 0;
+-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
++    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, use_sparse);
+ }
+ 
+ template <int D, ggml_type type_K, ggml_type type_V>
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 2460f385d..85df058a4 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -312,6 +312,8 @@ static void launch_mask_to_sparse_indices(
+         const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
+     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
+     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
++                        ncols1 == 2       ? (n_queries % 2 != 0 ? flash_attn_mask_to_sparse_indices<2, true,  aligned, nthreads>
++                                                                : flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads>) :
+                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
+                                              flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+     ggml_cuda_kernel_launch(kernel, launch_params,
+@@ -345,7 +347,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+     const int64_t s33 = mask->nb[3] / sizeof(half);
+     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
+     // the last group of queries is partial only if ncols1 does not divide n_queries
+-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
++    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 8);
+ 
+     if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
+         launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+@@ -448,6 +450,54 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ }
+ #endif // GGML_USE_HIP
+ 
++#ifdef GGML_USE_HIP
++// GGML_CUDA_VEC_SPARSE=0 turns the HIP sparse vec path below off
++static bool ggml_cuda_fattn_env_enabled(const char * name) {
++    const char * e = getenv(name);
++    return !(e && atoi(e) == 0);
++}
++
++static bool ggml_cuda_fattn_vec_sparse_enabled() {
++    static const bool enabled = ggml_cuda_fattn_env_enabled("GGML_CUDA_VEC_SPARSE");
++    return enabled;
++}
++#endif // GGML_USE_HIP
++
++// HIP: with the n_kv_max hint (e.g. Qwen4 QSA decode) the vec kernel reads only the selected cells of K/V,
++// listed per Q tile by ggml_cuda_flash_attn_ext_compact_mask, instead of the whole cache. Exact: the other cells are -inf.
++bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst) {
++#ifdef GGML_USE_HIP
++    if (!ggml_cuda_fattn_vec_sparse_enabled()) {
++        return false;
++    }
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++
++    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
++
++    float max_bias      = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++
++    if (!mask || dst->src[5] || ggml_flash_attn_ext_has_bias(dst) || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++    if (mask->type != GGML_TYPE_F16 || mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1) {
++        return false;
++    }
++
++    // one list per tile of cols_per_block queries (1 or 2, see ggml_cuda_flash_attn_ext_vec_case), the union of their cells
++    const int64_t cols_per_block = Q->ne[1] == 1 ? 1 : 2;
++    const int64_t n_list = std::min<int64_t>(K->ne[1], cols_per_block*n_kv_max);
++    return K->ne[1] >= 8192 && 4*n_list <= K->ne[1];
++#else
++    GGML_UNUSED(dst);
++    return false;
++#endif // GGML_USE_HIP
++}
++
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
+     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
+@@ -1060,6 +1110,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+     }
+ 
++#ifdef GGML_USE_HIP
++    // A quantized K/V with the n_kv_max hint at decode or speculative verify: the vec kernel reads only the selected cells.
++    // The kernels below read all of K/V (the tile kernel for q4_0/q8_0 on RDNA3/4, the vec kernel) or convert all of it to f16.
++    if ((K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && !bias_indexed && Q->ne[1] <= 4 &&
++            Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
++            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr &&
++            ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst)) {
++        return BEST_FATTN_KERNEL_VEC;
++    }
++#endif // GGML_USE_HIP
++
+     // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
+     if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
+         return BEST_FATTN_KERNEL_TILE;
+-- 
+2.56.1
+
